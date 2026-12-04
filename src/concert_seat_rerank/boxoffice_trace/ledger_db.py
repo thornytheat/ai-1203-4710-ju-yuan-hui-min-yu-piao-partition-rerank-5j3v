@@ -245,7 +245,11 @@ class BoxOfficeTraceLedger:
         finally:
             conn.close()
 
-    def dump_atomic_json(self, destination: str | Path) -> ExportSealReceipt:
+    def dump_atomic_json(
+        self,
+        destination: str | Path,
+        extra_sections: Mapping[str, object] | None = None,
+    ) -> ExportSealReceipt:
         dest_path = Path(destination)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -267,13 +271,15 @@ class BoxOfficeTraceLedger:
         latest_ver = bias_versions[-1]["model_version"] if bias_versions else (
             max((int(r["bias_model_version"]) for r in runs), default=0)
         )
-        ledger_body = {
+        ledger_body: dict[str, object] = {
             "exported_at": exported_at,
             "journal_mode": mode,
             "latest_bias_version": latest_ver,
             "propensity_versions": bias_versions,
             "rerank_runs": runs,
         }
+        if extra_sections:
+            ledger_body.update(dict(extra_sections))
         seal = compute_envelope_sha256(ledger_body)
         envelope = {
             "format_tag": "concert-boxoffice-trace-v1",

@@ -17,6 +17,7 @@
 | M5 | `tier_diversity_packer` | 多通道异构得分无尺度校准融合、IPS 去偏、价档/楼层多样性重排与空集安全评测 | `src/concert_seat_rerank/tier_diversity_packer/types.py` `src/concert_seat_rerank/tier_diversity_packer/diversifier.py` | `tests/test_tier_diversity_packer.py` |
 | M6 | `quota_conservation` | 惠民补贴金额与席位配额最大余额法分摊与守恒校验 | `src/concert_seat_rerank/quota_conservation/types.py` `src/concert_seat_rerank/quota_conservation/allocator.py` | `tests/test_quota_conservation.py` |
 | M7 | `boxoffice_trace` | 绑定倒计时快照与位置倾向版本的 SQLite WAL 排单台账与原子 JSON 封条导出 | `src/concert_seat_rerank/boxoffice_trace/types.py` `src/concert_seat_rerank/boxoffice_trace/ledger_db.py` | `tests/test_boxoffice_trace.py` |
+| M8 | `order_fulfillment` | 出单环节共享活动余额台账：价档信封 PRIMARY→跨档 SPILLOVER 裁定、并发硬上限、确认/退票幂等、只追加核销与冲销流水、额度去向回执 | `src/concert_seat_rerank/order_fulfillment/types.py` `policy.py` `order_ledger.py` `service.py` | `tests/test_order_fulfillment.py` |
 
 ## 深度登记表（TRAP 矩阵）
 
@@ -30,6 +31,7 @@
 | TRAP-50 | 时效、视线与折扣三通道原始量纲不同直接相加致单路垄断，且首屏曝光偏置压制尾部优质惠民席位 | 采用 RRF 秩融合与经验分位数校准保证单路放大 500 倍不改排序，叠加 IPS 逆倾向加权提升尾部高质席位曝光 | `src/concert_seat_rerank/tier_diversity_packer/diversifier.py` | `tests/test_tier_diversity_packer.py::TestTierDiversityPacker::test_trap50_channel_scale_invariance_under_500x_multiplier` |
 | TRAP-43 | 空余票池、全 OOD 拒识或全负样本评测桶导致 `NDCG/F1/PR-AUC` 除零崩溃或虚高 | 重排显式返回 `EMPTY_POOL`/`ALL_OOD_REJECTED`；评测器区分空正样本策略并安全报告 `ALL_NEGATIVE_BUCKET`、PR-AUC 与宏微平均 F1 | `src/concert_seat_rerank/tier_diversity_packer/diversifier.py` | `tests/test_tier_diversity_packer.py::TestTierDiversityPacker::test_trap43_all_negative_eval_bucket_avoids_zero_division` |
 | TRAP-24 | 补贴金额或席位配额各自四舍五入后总和不等于预算总额（如 100.00 分 3 份少 0.01 或分 6 份多 0.02） | 使用 Hamilton 最大余额法结合确定性并列排序分配，每次分摊后强制执行 `assert_conservation` 守恒校验 | `src/concert_seat_rerank/quota_conservation/allocator.py` | `tests/test_quota_conservation.py::TestQuotaConservation::test_trap24_decimal_subsidy_split_conserves_exact_total_for_thirds` |
+| TRAP-61 | 多批次并发出单时累计核销补贴/席位突破活动总额；同一确认重试重复扣减；退票后原核销流水被覆盖且额度回补错档；提前跨档调剂挤掉原价档退票后的再售惠民机会 | 每笔确认在 `BEGIN IMMEDIATE` 事务内基于最新信封快照做 PRIMARY→SPILLOVER 瀑布裁定并原子写入，提交前八向对账失败即回滚；`idempotency_key`/`order_id`/`refund_key` 唯一约束 + 指纹冲突拒收实现重试回放；核销流水只追加，退票追加按电荷来源 FIFO 切片的冲销记录逐源回补；跨档借用上限恒为捐赠方闲置信封，退票冲销后原价档信封即时复原 | `src/concert_seat_rerank/order_fulfillment/policy.py` `order_ledger.py` `service.py` | `tests/test_order_fulfillment.py::TestIdempotencyAndConcurrency::test_concurrent_batches_cumulative_writeoff_caps_never_exceed_totals`、`...test_concurrent_same_key_hammered_by_many_threads_dedupes_to_one`、`TestSpilloverAdjudicationAndRefundReplenishment::test_stranded_tier_idle_quota_spills_to_neighbor_and_refund_restores_original`、`TestRefundFlowAndPersistence::test_refund_releases_balance_but_original_writeoff_flow_is_retained` |
 
 ## 模块依赖拓扑（严格 DAG）
 
@@ -37,3 +39,4 @@
 - 第 1 层：`urgency_decay_model`、`sightline_scorer`（仅依赖 `showtime_pool_ingest` 公共导出）
 - 第 2 层：`tier_diversity_packer`（依赖 `showtime_pool_ingest`、`seat_bias_estimator`、`urgency_decay_model`、`sightline_scorer` 公共导出）
 - 第 3 层：`boxoffice_trace`（依赖 `seat_bias_estimator`、`tier_diversity_packer`、`quota_conservation` 公共导出）
+- 第 4 层：`order_fulfillment`（依赖第 0 层 `quota_conservation`、`showtime_pool_ingest` 公共导出；被 `ranker_app` 装配，与 `boxoffice_trace` 同库不同表，导出时并入同一 SHA-256 封条台账体）

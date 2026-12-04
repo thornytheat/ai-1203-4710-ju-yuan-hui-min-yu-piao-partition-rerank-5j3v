@@ -23,5 +23,12 @@
     "max_per_tier": 2,
     "max_per_floor": 3,
     "enable_ips_debiasing": true
+  },
+  "ordering": {
+    "policy_version": "tier-quota-adjudicator-v1",
+    "spillover_enabled": true,
+    "spillover_strand_first": true,
+    "close_before_curtain_minutes": 0,
+    "charge_waterfall": ["PRIMARY_ENTITLEMENT", "CROSS_TIER_SPILLOVER"]
   }
 }

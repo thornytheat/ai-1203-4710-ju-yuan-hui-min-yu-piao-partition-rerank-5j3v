@@ -1,0 +1,19 @@
+{
+  "idempotency_key": "ORDER-CONFIRM-20261204-0001",
+  "order_id": "ORD-20261204-0001",
+  "batch_id": "BATCH-NEAR-CURTAIN-01",
+  "campaign_id": "CULTURE-SUBSIDY-2026W49",
+  "source_run_id": "BOX-EXAMPLE-RUN",
+  "operator": "boxoffice_ops",
+  "as_of_utc": "2026-12-03T10:00:00Z",
+  "items": [
+    {
+      "ticket_id": "TKT-SYM-101",
+      "quantity": 1
+    },
+    {
+      "ticket_id": "TKT-SYM-103",
+      "quantity": 1
+    }
+  ]
+}

@@ -7,6 +7,7 @@ from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
 from concert_seat_rerank.boxoffice_trace import BoxOfficeTraceError
+from concert_seat_rerank.order_fulfillment import OrderFulfillmentError
 from concert_seat_rerank.quota_conservation import QuotaAllocationError
 from concert_seat_rerank.ranker_app import ConcertRerankApp, RuntimeConfigPaths
 from concert_seat_rerank.seat_bias_estimator import BiasRegistryError, StaleBiasVersionError
@@ -29,6 +30,25 @@ class BoxOfficeRouter:
             ("POST", "/api/v1/rerank"): self._post_rerank,
             ("POST", "/api/v1/propensity/publish"): self._post_publish_bias,
             ("POST", "/api/v1/traps/verify"): self._post_verify_traps,
+            # M8 shared-campaign order issuance / refund / balance
+            ("POST", "/api/v1/orders"): self._post_order_confirm,
+            ("POST", "/api/v1/order"): self._post_order_confirm,
+            ("POST", "/api/v1/orders/confirm"): self._post_order_confirm,
+            ("POST", "/api/v1/orders/create"): self._post_order_confirm,
+            ("POST", "/api/v1/orders/issue"): self._post_order_confirm,
+            ("POST", "/api/v1/orders/adjudicate"): self._post_order_adjudicate,
+            ("POST", "/api/v1/order/confirm"): self._post_order_confirm,
+            ("POST", "/api/v1/order/issue"): self._post_order_confirm,
+            ("POST", "/api/v1/orders/refund"): self._post_order_refund,
+            ("POST", "/api/v1/order/refund"): self._post_order_refund,
+            ("GET", "/api/v1/orders"): self._get_orders,
+            ("GET", "/api/v1/orders/detail"): self._get_order_detail,
+            ("GET", "/api/v1/campaign/balance"): self._get_campaign_balance,
+            ("GET", "/api/v1/orders/balance"): self._get_campaign_balance,
+            ("GET", "/api/v1/quota/balance"): self._get_campaign_balance,
+            ("GET", "/api/v1/order-ledger/writeoffs"): self._get_writeoffs,
+            ("GET", "/api/v1/order-ledger/reversals"): self._get_reversals,
+            ("GET", "/api/v1/order-ledger/refunds"): self._get_refunds,
         }
 
     def endpoints(self) -> list[dict[str, str]]:
@@ -53,6 +73,11 @@ class BoxOfficeRouter:
             return fn(payload or {}, query)
         except StaleBiasVersionError as exc:
             return HTTPStatus.CONFLICT, {"ok": False, **exc.serialize()}
+        except OrderFulfillmentError as exc:
+            status = exc.http_status if exc.http_status in {
+                400, 404, 409, 422, 500, 503
+            } else 400
+            return status, {"ok": False, **exc.serialize()}
         except (
             TicketIngestError,
             BiasRegistryError,
@@ -63,6 +88,12 @@ class BoxOfficeRouter:
             return HTTPStatus.BAD_REQUEST, {"ok": False, **exc.serialize()}
         except BoxOfficeTraceError as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, **exc.serialize()}
+        except Exception as exc:  # noqa: BLE001 - never drop a client connection
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "ok": False,
+                "error_code": "INTERNAL_ERROR",
+                "message": f"Unexpected server error: {type(exc).__name__}: {exc}",
+            }
 
     def _healthz(self, _body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
         metrics = self.app.store.pool_metrics()
@@ -130,6 +161,73 @@ class BoxOfficeRouter:
     def _post_verify_traps(self, _body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
         report = self.app.verify_all_traps()
         return HTTPStatus.OK, {"ok": bool(report["all_passed"]), **report}
+
+    # ------------------------------------------------------------------
+    # M8 order issuance / refund / campaign balance
+    # ------------------------------------------------------------------
+    def _post_order_confirm(self, body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        receipt = self.app.confirm_order(body)
+        return HTTPStatus.OK, {"ok": True, **receipt}
+
+    def _post_order_adjudicate(self, body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        ruling = self.app.adjudicate_order(body)
+        # A rejected ruling is a successful HTTP response carrying the decision;
+        # callers branch on adjudication.decision / ok.
+        return HTTPStatus.OK, {"ok": True, **ruling}
+
+    def _post_order_refund(self, body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        receipt = self.app.refund_order(body)
+        return HTTPStatus.OK, {"ok": True, **receipt}
+
+    def _get_orders(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        raw_limit = query.get("limit", ["20"])[0]
+        limit = max(1, min(500, int(raw_limit))) if raw_limit.isdigit() else 20
+        order_ref = query.get("order_id") or query.get("ref") or query.get("idempotency_key")
+        if order_ref:
+            order = self.app.get_order(str(order_ref[0]))
+            if order is None:
+                return HTTPStatus.NOT_FOUND, {
+                    "ok": False,
+                    "error_code": "ORDER_NOT_FOUND",
+                    "message": f"No order matches {order_ref[0]!r}",
+                }
+            return HTTPStatus.OK, {"ok": True, "order": order}
+        return HTTPStatus.OK, {"ok": True, "orders": self.app.list_orders(limit=limit)}
+
+    def _get_order_detail(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        refs = query.get("order_id") or query.get("ref") or query.get("idempotency_key")
+        if not refs:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_ORDER_REF",
+                "message": "Provide order_id or idempotency_key query parameter",
+            }
+        order = self.app.get_order(str(refs[0]))
+        if order is None:
+            return HTTPStatus.NOT_FOUND, {
+                "ok": False,
+                "error_code": "ORDER_NOT_FOUND",
+                "message": f"No order matches {refs[0]!r}",
+            }
+        return HTTPStatus.OK, {"ok": True, "order": order}
+
+    def _get_campaign_balance(self, _body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        return HTTPStatus.OK, {"ok": True, "balance": self.app.order_campaign_balance()}
+
+    def _get_writeoffs(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        raw_limit = query.get("limit", ["200"])[0]
+        limit = max(1, min(2000, int(raw_limit))) if raw_limit.isdigit() else 200
+        return HTTPStatus.OK, {"ok": True, "writeoff_records": self.app.list_order_writeoffs(limit=limit)}
+
+    def _get_reversals(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        raw_limit = query.get("limit", ["200"])[0]
+        limit = max(1, min(2000, int(raw_limit))) if raw_limit.isdigit() else 200
+        return HTTPStatus.OK, {"ok": True, "reversal_records": self.app.list_order_reversals(limit=limit)}
+
+    def _get_refunds(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        raw_limit = query.get("limit", ["200"])[0]
+        limit = max(1, min(2000, int(raw_limit))) if raw_limit.isdigit() else 200
+        return HTTPStatus.OK, {"ok": True, "refunds": self.app.list_order_refunds(limit=limit)}
 
 
 def create_boxoffice_server(

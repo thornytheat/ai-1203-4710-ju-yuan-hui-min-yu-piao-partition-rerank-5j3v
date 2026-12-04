@@ -7,6 +7,12 @@ from pathlib import Path
 from typing import Mapping, NamedTuple, Sequence
 
 from concert_seat_rerank.boxoffice_trace import BoxOfficeTraceLedger, verify_trace_export
+from concert_seat_rerank.order_fulfillment import (
+    POLICY_VERSION as ORDER_QUOTA_POLICY_VERSION,
+    OrderCatalog,
+    OrderCatalogTicket,
+    OrderFulfillmentService,
+)
 from concert_seat_rerank.quota_conservation import (
     allocate_decimal_budget,
     allocate_integer_quota,
@@ -72,6 +78,13 @@ class ConcertRerankApp:
         self.ledger = BoxOfficeTraceLedger(paths.db_path)
         self._policy = self._load_json(paths.config_dir / "rerank_policy.json")
         self._venue_cfg = self._load_json(paths.config_dir / "venue_quotas.json")
+        ordering_cfg = self._policy.get("ordering")
+        self.order_service = OrderFulfillmentService(
+            db_path=paths.db_path,
+            campaign_provider=self.store.fetch_subsidy_campaign,
+            catalog_provider=self._build_order_catalog,
+            policy_config=ordering_cfg if isinstance(ordering_cfg, Mapping) else {},
+        )
 
     @staticmethod
     def _load_json(path: Path) -> dict[str, object]:
@@ -87,6 +100,11 @@ class ConcertRerankApp:
             calibration_path=self.paths.data_dir / "calibration_holdout.json",
             overwrite=overwrite,
         )
+        if overwrite:
+            # Reseed semantics: drop the runtime order quota ledger so the new
+            # campaign envelopes start from zero.  Refund-driven retention is
+            # unaffected during normal operation (refunds only append).
+            self.order_service.reset_state()
         reg = self.store.fetch_propensity_registry()
         self.ledger.archive_bias_snapshot(reg.snapshot())
         return summary
@@ -94,6 +112,87 @@ class ConcertRerankApp:
     def _ensure_ready(self) -> None:
         if not self.store.is_initialized():
             self.initialize_pool(overwrite=False)
+
+    def _build_order_catalog(self) -> OrderCatalog:
+        """Resolve the ingested near-curtain pool into the order catalog."""
+        self._ensure_ready()
+        stored_ref, _venue_name, stored_tickets = self.store.fetch_ticket_pool_doc()
+        bucket_min = int(self._policy.get("bucket_minutes", 15))
+        valid_tiers = frozenset(self._venue_cfg.get("valid_tiers", DEFAULT_TIERS))
+        valid_floors = frozenset(self._venue_cfg.get("valid_floors", DEFAULT_FLOORS))
+        ingest_res = ingest_ticket_pool(
+            list(stored_tickets),
+            reference_iso=stored_ref,
+            bucket_minutes=bucket_min,
+            valid_tiers=valid_tiers,
+            valid_floors=valid_floors,
+        )
+        tickets: dict[str, OrderCatalogTicket] = {}
+        tier_seats: dict[str, int] = {}
+        for seat in ingest_res.accepted:
+            tickets[seat.ticket_id] = OrderCatalogTicket(
+                ticket_id=seat.ticket_id,
+                tier=seat.tier,
+                floor=seat.floor,
+                seat_label=seat.seat_label,
+                performance_id=seat.performance_id,
+                curtain_utc_iso=seat.curtain_utc_iso,
+                minutes_to_curtain=seat.minutes_to_curtain,
+                list_price_cents=int((seat.list_price * 100).to_integral_value()),
+                benefit_price_cents=int((seat.benefit_price * 100).to_integral_value()),
+                unit_subsidy_cents=int(((seat.list_price - seat.benefit_price) * 100).to_integral_value()),
+                remaining_in_section=int(seat.remaining_in_section),
+            )
+            tier_seats[seat.tier] = tier_seats.get(seat.tier, 0) + int(seat.remaining_in_section)
+        return OrderCatalog(
+            reference_utc_iso=ingest_res.reference_utc_iso,
+            tickets=tickets,
+            tier_seats=tier_seats,
+        )
+
+    # ------------------------------------------------------------------
+    # Order issuance / refund facade (M8 shared campaign quota ledger)
+    # ------------------------------------------------------------------
+    def confirm_order(self, request: Mapping[str, object]) -> dict[str, object]:
+        self._ensure_ready()
+        return self.order_service.confirm_order(request)
+
+    # Common aliases for callers that prefer domain vocabulary.
+    issue_order = confirm_order
+    create_order = confirm_order
+    place_order = confirm_order
+
+    def refund_order(self, request: Mapping[str, object]) -> dict[str, object]:
+        self._ensure_ready()
+        return self.order_service.refund_order(request)
+
+    cancel_order = refund_order
+
+    def order_campaign_balance(self) -> dict[str, object]:
+        self._ensure_ready()
+        return self.order_service.campaign_balance()
+
+    get_campaign_balance = order_campaign_balance
+    order_quota_balance = order_campaign_balance
+
+    def adjudicate_order(self, request: Mapping[str, object]) -> dict[str, object]:
+        self._ensure_ready()
+        return self.order_service.adjudicate_order(request)
+
+    def get_order(self, order_ref: str) -> dict[str, object] | None:
+        return self.order_service.get_order(order_ref)
+
+    def list_orders(self, *, limit: int = 20) -> list[dict[str, object]]:
+        return self.order_service.list_orders(limit=limit)
+
+    def list_order_writeoffs(self, *, limit: int = 200) -> list[dict[str, object]]:
+        return self.order_service.list_writeoffs(limit=limit)
+
+    def list_order_reversals(self, *, limit: int = 200) -> list[dict[str, object]]:
+        return self.order_service.list_reversals(limit=limit)
+
+    def list_order_refunds(self, *, limit: int = 200) -> list[dict[str, object]]:
+        return self.order_service.list_refunds(limit=limit)
 
     def _build_sightline_scorer(self) -> tuple[SightlineAcousticScorer, dict[str, object]]:
         holdout = self.store.fetch_calibration_holdout()
@@ -211,6 +310,25 @@ class ConcertRerankApp:
             campaign_id=str(campaign.get("campaign_id", "CULTURE-SUBSIDY")),
         )
 
+        # Hand the exact same Hamilton envelopes to the M8 order issuance
+        # governor; every later batch confirms against this shared balance.
+        order_campaign = self.order_service.ensure_campaign()
+        order_handoff = {
+            "policy_version": ORDER_QUOTA_POLICY_VERSION,
+            "campaign_id": str(order_campaign["campaign_id"]),
+            "shared_balance": {
+                "total_budget_cny": f"{budget_plan.total_budget:.2f}",
+                "total_quota_tickets": quota_plan.total_seats,
+            },
+            "tier_budget_envelopes": [share.as_record() for share in budget_plan.shares],
+            "tier_seat_envelopes": [share.as_record() for share in quota_plan.shares],
+            "order_endpoints": [
+                "POST /api/v1/orders",
+                "POST /api/v1/orders/refund",
+                "GET /api/v1/campaign/balance",
+            ],
+        }
+
         ledger_entry = self.ledger.append_rerank_run(
             reference_utc_iso=ingest_res.reference_utc_iso,
             pool_digest=ingest_res.pool_digest,
@@ -229,6 +347,7 @@ class ConcertRerankApp:
             "rerank": rerank_out.as_record(),
             "budget_allocation": budget_plan.as_record(),
             "quota_allocation": quota_plan.as_record(),
+            "order_fulfillment_handoff": order_handoff,
         }
 
     def publish_propensity(
@@ -253,7 +372,8 @@ class ConcertRerankApp:
 
     def export_ledger_snapshot(self, output_path: str | Path) -> dict[str, object]:
         self._ensure_ready()
-        receipt = self.ledger.dump_atomic_json(output_path)
+        extra_sections: dict[str, object] = {"order_fulfillment": self.order_service.export_sections()}
+        receipt = self.ledger.dump_atomic_json(output_path, extra_sections=extra_sections)
         valid, reason = verify_trace_export(output_path)
         data = receipt.as_record()
         data["seal_verified"] = valid
